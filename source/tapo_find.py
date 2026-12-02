@@ -5,6 +5,7 @@ Exit code 1 if a known device is missing.
 """
 import asyncio
 import os
+import re
 import sys
 
 import netops
@@ -15,8 +16,13 @@ KNOWN_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file
                           "tapo.env")
 
 
+MAC_RE = re.compile(r"^([0-9A-F]{2}[:-]){5}[0-9A-F]{2}$", re.I)
+
+
 def load_known(path=KNOWN_FILE):
-    return {mac.upper().replace("-", ":"): label for mac, label in netops.load_env(path).items()}
+    # solo chiavi-MAC: altre variabili nello stesso file (es. credenziali) vengono ignorate
+    return {mac.upper().replace("-", ":"): label
+            for mac, label in netops.load_env(path).items() if MAC_RE.match(mac)}
 
 
 KNOWN = load_known()

@@ -68,6 +68,10 @@ class TestLoadKnown(unittest.TestCase):
         self.assertEqual(load_known(path), {"AA:BB:CC:00:00:01": "Presa 1",
                                             "AA:BB:CC:00:00:02": "Camera"})
 
+    def test_non_mac_keys_ignored(self):
+        path = self._file("KASA_USERNAME=x\nAA:BB:CC:00:00:01=Presa\n")
+        self.assertEqual(load_known(path), {"AA:BB:CC:00:00:01": "Presa"})
+
     def test_garbage_lines_ignored(self):
         self.assertEqual(load_known(self._file("non una riga valida\n")), {})
 
