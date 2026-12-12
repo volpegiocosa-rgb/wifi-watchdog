@@ -1,4 +1,5 @@
 import os
+import subprocess
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ class FakeRun:
     def __init__(self, returncodes=None, exc=None):
         self.calls = []
         self.inputs = []
+        self.kws = []
         self.returncodes = list(returncodes or [])
         self.exc = exc
 
@@ -18,6 +20,7 @@ class FakeRun:
             raise self.exc
         self.calls.append(argv)
         self.inputs.append(kw.get("input"))
+        self.kws.append(kw)
         rc = self.returncodes.pop(0) if self.returncodes else 0
         return SimpleNamespace(returncode=rc, stdout="", stderr="")
 
@@ -82,6 +85,128 @@ class TelegramTest(unittest.TestCase):
     def test_false_on_curl_error(self):
         self.assertFalse(netops.send_telegram("t", "c", "x", FakeRun([22])))
         self.assertFalse(netops.send_telegram("t", "c", "x", FakeRun(exc=OSError())))
+
+
+
+ENV = {"POWERLINE_IP": "10.0.0.2", "POWERLINE_PWD": "pw", "POWERLINE_PLUG_MAC": "AA:BB:CC:00:00:01",
+       "TAPO_USER": "u", "TAPO_PASS": "p"}
+
+
+class PowerlineRebootTest(unittest.TestCase):
+    def test_child_gets_secret_on_stdin_with_hard_timeout(self):
+        run = FakeRun()
+        self.assertTrue(netops.powerline_reboot(ENV, run))
+        self.assertNotIn("pw", " ".join(run.calls[0]))
+        self.assertIn("pw", run.inputs[0])
+        self.assertIn("10.0.0.2", run.inputs[0])
+        self.assertLessEqual(run.kws[0]["timeout"], 60)
+
+    def test_hung_panel_times_out_returns_false(self):
+        run = FakeRun(exc=subprocess.TimeoutExpired("x", 30))
+        self.assertFalse(netops.powerline_reboot(ENV, run))
+
+    def test_child_failure_returns_false(self):
+        self.assertFalse(netops.powerline_reboot(ENV, FakeRun([1])))
+
+    def test_missing_config_returns_false(self):
+        run = FakeRun()
+        self.assertFalse(netops.powerline_reboot({}, run))
+        self.assertEqual(run.calls, [])
+
+    def test_have_helpers(self):
+        self.assertTrue(netops.have_powerline(ENV))
+        self.assertTrue(netops.have_presa(ENV))
+        self.assertFalse(netops.have_powerline({}))
+        self.assertFalse(netops.have_presa({"TAPO_USER": "u"}))
+
+
+class GatewayTest(unittest.TestCase):
+    def test_gateway_pings_only_gateway(self):
+        run = FakeRun()
+        self.assertTrue(netops.gateway("enp1s0", "192.168.0.1", run))
+        self.assertEqual(run.calls, [["ping", "-I", "enp1s0", "-c", "1", "-W", "2", "192.168.0.1"]])
+        self.assertFalse(netops.gateway("enp1s0", "g", FakeRun([1])))
+
+
+class FakePlug:
+    is_on = True
+
+    def __init__(self, rules, off_raises=False):
+        self.rules, self.calls, self.off_raises = rules, [], off_raises
+        self.protocol = self
+
+    async def query(self, req):
+        self.calls.append(req)
+        if "get_countdown_rules" in req:
+            return {"get_countdown_rules": self.rules}
+        return {}
+
+    async def update(self):
+        pass
+
+    async def turn_off(self):
+        self.calls.append("off")
+        if self.off_raises:
+            raise OSError("link perso")
+
+    async def disconnect(self):
+        self.calls.append("disconnect")
+
+
+GOOD = {"rule_list": [{"enable": True, "remain": 30, "desired_states": {"on": True}}]}
+
+
+def run_cycle(plug, delay=30):
+    async def connect(env):
+        return plug
+    return netops.presa_cycle(ENV, delay, connect)
+
+
+class PresaCycleTest(unittest.TestCase):
+    def test_rule_written_verified_then_off(self):
+        plug = FakePlug(GOOD)
+        self.assertTrue(run_cycle(plug))
+        self.assertEqual(plug.calls[0], {"add_countdown_rule": {
+            "delay": 30, "desired_states": {"on": True}, "enable": True, "remain": 30}})
+        self.assertEqual(plug.calls[1], {"get_countdown_rules": {}})
+        self.assertEqual(plug.calls[2:], ["off", "disconnect"])
+
+    def test_no_active_rule_means_no_off(self):
+        stale = {"rule_list": [{"enable": True, "remain": 0, "desired_states": {"on": True}}]}
+        wrong = {"rule_list": [{"enable": True, "remain": 30, "desired_states": {"on": False}}]}
+        for rules in ({"rule_list": []}, {"rule_list": [{"enable": False}]}, stale, wrong):
+            plug = FakePlug(rules)
+            self.assertFalse(run_cycle(plug))
+            self.assertNotIn("off", plug.calls)
+
+    def test_off_error_after_rule_is_uncertain_not_failure(self):
+        plug = FakePlug(GOOD, off_raises=True)
+        self.assertIsNone(run_cycle(plug))
+        self.assertIn("disconnect", plug.calls)
+
+    def test_disconnect_on_rule_failure(self):
+        plug = FakePlug({"rule_list": []})
+        run_cycle(plug)
+        self.assertIn("disconnect", plug.calls)
+
+    def test_connect_error_returns_false(self):
+        async def connect(env):
+            raise OSError("irraggiungibile")
+        self.assertFalse(netops.presa_cycle(ENV, 30, connect))
+
+    def test_plug_already_off_is_left_off(self):
+        plug = FakePlug(GOOD)
+        plug.is_on = False
+        self.assertEqual(run_cycle(plug), netops.PRESA_GIA_SPENTA)
+        self.assertEqual(plug.calls, ["disconnect"])  # nessuna regola di riaccensione
+
+    def test_unreachable_plug_is_not_a_cycle_failure(self):
+        async def connect(env):
+            raise netops.PresaNonTrovata("non sulla LAN")
+        self.assertEqual(netops.presa_cycle(ENV, 30, connect), netops.PRESA_NON_TROVATA)
+
+    def test_missing_config_returns_false(self):
+        self.assertFalse(netops.presa_cycle({}, 30, None))
 
 
 if __name__ == "__main__":

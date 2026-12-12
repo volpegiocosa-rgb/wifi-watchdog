@@ -2,7 +2,8 @@ import unittest
 
 from state import (BATTERIA, EMERGENZA, NORMALE, NOTIFY_BATTERIA,
                    NOTIFY_EMERGENZA, NOTIFY_NORMALE, NOTIFY_RETE_TORNATA,
-                   POWERSAVE_OFF, POWERSAVE_ON, WIFI_OFF, WIFI_ON, Machine)
+                   NOTIFY_RIPRISTINO_FALLITO, POWERLINE_REBOOT, POWERSAVE_OFF,
+                   POWERSAVE_ON, PRESA_CYCLE, WIFI_OFF, WIFI_ON, Machine)
 
 
 def feed_all(m, values):
@@ -94,6 +95,77 @@ class BatteriaTest(unittest.TestCase):
         m = in_emergenza()
         blackouts(m, [True] * 3)
         self.assertEqual(m.interval(), 60)
+
+
+
+def fails(m, n):
+    """n sonde cavo fallite in emergenza: azioni di ogni tick."""
+    return [m.feed(False) for _ in range(n)]
+
+
+class ScalaTest(unittest.TestCase):
+    def test_nothing_before_third_tick(self):
+        self.assertEqual(fails(in_emergenza(), 2), [[], []])
+
+    def test_reboot_at_third_failed_tick(self):
+        self.assertEqual(fails(in_emergenza(), 3)[-1], [POWERLINE_REBOOT])
+
+    def test_presa_two_ticks_after_reboot(self):
+        out = fails(in_emergenza(), 5)
+        self.assertEqual(out[3], [])
+        self.assertEqual(out[4], [PRESA_CYCLE])
+
+    def test_fallito_four_ticks_after_presa(self):
+        out = fails(in_emergenza(), 9)
+        self.assertEqual(out[5:8], [[], [], []])
+        self.assertEqual(out[8], [NOTIFY_RIPRISTINO_FALLITO])
+
+    def test_cooldown_then_restart(self):
+        m = in_emergenza()
+        fails(m, 9)
+        out = fails(m, 120)
+        self.assertEqual(out[:119], [[]] * 119)
+        self.assertEqual(out[119], [POWERLINE_REBOOT])
+
+    def test_ok_at_due_tick_postpones(self):
+        m = in_emergenza()
+        fails(m, 2)
+        self.assertEqual(m.feed(True), [])
+        self.assertEqual(m.feed(False), [POWERLINE_REBOOT])
+
+    def test_blackout_down_blocks_steps(self):
+        m = in_emergenza()
+        m.feed_blackout(True)
+        self.assertEqual(fails(m, 3), [[], [], []])
+        m.feed_blackout(False)
+        self.assertEqual(m.feed(False), [POWERLINE_REBOOT])
+
+    def test_return_from_batteria_restarts_scala(self):
+        m = in_emergenza()
+        blackouts(m, [True] * 3)
+        m.feed_blackout(False)
+        self.assertEqual(fails(m, 3)[-1], [POWERLINE_REBOOT])
+
+    def test_flapping_does_not_repeat_ladder_within_hour(self):
+        m = in_emergenza()
+        fails(m, 5)  # reboot + presa
+        feed_all(m, [True] * 3)  # normale
+        feed_all(m, [False] * 3)  # di nuovo emergenza
+        out = fails(m, 100)
+        self.assertEqual([x for x in out if x], [])
+
+    def test_ladder_allowed_again_after_hour(self):
+        m = in_emergenza()
+        fails(m, 5)
+        feed_all(m, [True] * 3)
+        feed_all(m, [False] * 3)
+        out = fails(m, 130)
+        self.assertIn([POWERLINE_REBOOT], out)
+
+    def test_gateway_ok_means_isp_outage_no_steps(self):
+        m = in_emergenza()
+        self.assertEqual([m.feed(False, gateway_ok=True) for _ in range(6)], [[]] * 6)
+        self.assertEqual(m.feed(False), [POWERLINE_REBOOT])
 
 
 if __name__ == "__main__":

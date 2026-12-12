@@ -21,6 +21,13 @@ else
     echo "Regola polkit già presente"
 fi
 
+# Cavo e Wifi stanno sulla stessa rete: senza, il Wifi risponde agli ARP del cavo
+# (ARP flux) e la sonda `ping -I enp1s0` fallisce anche a cavo sano
+SYSCTL=/etc/sysctl.d/50-wifi-monitor.conf
+echo "Scrivo $SYSCTL"
+printf '%s\n' "net.ipv4.conf.all.arp_ignore=1" "net.ipv4.conf.all.arp_announce=2" | sudo tee "$SYSCTL" >/dev/null
+sudo /usr/sbin/sysctl -q -p "$SYSCTL"
+
 # Risparmio energetico CPU/bluetooth e poweroff per lo stato batteria
 BIN=/usr/local/sbin/wifi-monitor-powersave
 SUDOERS=/etc/sudoers.d/wifi-monitor

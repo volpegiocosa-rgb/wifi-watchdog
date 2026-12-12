@@ -9,6 +9,14 @@ NOTIFY_BATTERIA = "notify_batteria"
 NOTIFY_RETE_TORNATA = "notify_rete_tornata"
 POWERSAVE_ON = "powersave_on"
 POWERSAVE_OFF = "powersave_off"
+POWERLINE_REBOOT = "powerline_reboot"
+PRESA_CYCLE = "presa_cycle"
+NOTIFY_RIPRISTINO_FALLITO = "notify_ripristino_fallito"
+
+# scala in emergenza: (tick da 30 s di attesa prima dell'azione, azione)
+SCALA = [(3, POWERLINE_REBOOT), (2, PRESA_CYCLE), (4, NOTIFY_RIPRISTINO_FALLITO)]
+COOLDOWN = 120  # tick (1 h) prima di ripartire dal primo gradino
+COOLDOWN_S = 3600  # la scala parte al massimo una volta all'ora, anche con link che va e viene
 
 
 class Machine:
@@ -19,17 +27,47 @@ class Machine:
         self.bcount = 0  # blackout consecutivi (solo in emergenza)
         self.state = NORMALE
         self.count = 0  # fallimenti (normale) o successi (emergenza) consecutivi
+        self.now = 0  # secondi cumulati dai feed (solo orientativo: in batteria non avanza)
+        self.ladder_at = None  # istante dell'ultimo primo gradino: sopravvive a _scala_reset
+        self._scala_reset()
 
-    def feed(self, ok):
+    def _scala_reset(self):
+        self.step, self.wait, self.due = 0, 0, SCALA[0][0]
+
+    def _scala(self, gateway_ok):
+        # solo se il cavo è davvero giù (gateway muto), nessun blackout in corso
+        if self.wait < self.due or self.bcount or gateway_ok:
+            return []
+        if self.step == 0:
+            if self.ladder_at is not None:
+                left = self.ladder_at + COOLDOWN_S - self.now
+                if left > 0:  # già partita da meno di un'ora: aspetta
+                    self.wait, self.due = 0, -(-left // 30)
+                    return []
+            self.ladder_at = self.now
+        act = SCALA[self.step][1]
+        self.step += 1
+        self.wait = 0
+        if self.step == len(SCALA):
+            self.step, self.due = 0, COOLDOWN
+        else:
+            self.due = SCALA[self.step][0]
+        return [act]
+
+    def feed(self, ok, gateway_ok=False):
         if self.state == BATTERIA:
             return []
+        self.now += self.interval()
+        if self.state == EMERGENZA:
+            self.wait += 1
         # in normale conta i fallimenti, in emergenza i successi
         if (self.state == NORMALE) == ok:
             self.count = 0
-            return []
+            return self._scala(gateway_ok) if self.state == EMERGENZA else []
         self.count += 1
         if self.state == NORMALE and self.count >= self.fail_threshold:
             self.state, self.count, self.bcount = EMERGENZA, 0, 0
+            self._scala_reset()
             return [WIFI_ON, NOTIFY_EMERGENZA]
         if self.state == EMERGENZA and self.count >= self.ok_threshold:
             self.state, self.count = NORMALE, 0
@@ -44,6 +82,7 @@ class Machine:
                 return [POWERSAVE_ON, NOTIFY_BATTERIA]
         elif self.state == BATTERIA and not down:
             self.state, self.count, self.bcount = EMERGENZA, 0, 0
+            self._scala_reset()
             return [POWERSAVE_OFF, NOTIFY_RETE_TORNATA]
         return []
 

@@ -37,10 +37,29 @@ def match(found, known=KNOWN):
     return located, missing, unknown
 
 
-async def scan(timeout=5):
+def interfaces(root="/sys/class/net"):
+    """Schede fisiche (cavo e Wifi): escluse lo, docker, tailscale."""
+    return [i for i in os.listdir(root) if os.path.exists(os.path.join(root, i, "device"))]
+
+
+async def _discover(interface):
     from kasa import Discover  # discovery needs no credentials
-    devs = await Discover.discover(timeout=timeout)
+    devs = await Discover.discover(interface=interface, discovery_timeout=5)
     return {ip: d.mac for ip, d in devs.items()}
+
+
+async def scan(ifaces=None, discover=_discover):
+    """Broadcast su ogni scheda: senza, esce solo dalla rotta di default (il cavo,
+    anche quando è morto). Errore solo se falliscono tutte."""
+    res = await asyncio.gather(*(discover(i) for i in ifaces or interfaces()),
+                               return_exceptions=True)
+    ok = [r for r in res if isinstance(r, dict)]
+    for r in res:
+        if not isinstance(r, dict):
+            print(f"scansione fallita su una scheda: {r}", file=sys.stderr)
+    if res and not ok:
+        raise res[0]
+    return {ip: mac for r in ok for ip, mac in r.items()}
 
 
 def blackout(scan=scan, known=None):
@@ -51,6 +70,9 @@ def blackout(scan=scan, known=None):
         return False
     try:
         found = asyncio.run(scan())
+    except ImportError as e:  # daemon con il Python sbagliato (manca kasa): non è un blackout
+        print(f"sonda blackout non disponibile: {e}", file=sys.stderr)
+        return False
     except Exception:
         return True
     return not match(found, known)[0]

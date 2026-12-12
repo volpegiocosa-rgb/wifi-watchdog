@@ -4,9 +4,15 @@ import socket
 import tempfile
 import unittest
 
-from state import Machine
+import netops
+from state import PRESA_CYCLE, Machine
+from version import VERSION
 from watchdog import (MSG_BATTERIA, MSG_EMERGENZA, MSG_NORMALE,
-                      MSG_RETE_TORNATA, MSG_SPEGNIMENTO, Daemon)
+                      MSG_POWERLINE_FALLITO, MSG_POWERLINE_REBOOT,
+                      MSG_PRESA_CYCLE, MSG_PRESA_FALLITA, MSG_PRESA_GIA_SPENTA,
+                      MSG_PRESA_INCERTA, MSG_RETE_TORNATA,
+                      MSG_RIPRISTINO_FALLITO, MSG_SPEGNIMENTO, Daemon,
+                      scala_actions)
 
 
 class Fakes:
@@ -240,6 +246,7 @@ class SocketTest(unittest.TestCase):
             reply = json.loads(c.recv(1024))
             c.close()
             self.assertEqual(reply["state"], "normale")
+            self.assertEqual(reply["version"], VERSION)
         finally:
             d.close()
 
@@ -273,6 +280,149 @@ class SocketTest(unittest.TestCase):
         s.close()  # file resta, nessun listener
         d.start_server()
         d.close()
+
+
+
+class ScalaDaemonTest(unittest.TestCase):
+    def setUp(self):
+        self.fk = Fakes(blackouts=[False] * 50)
+        self.clock = Clock()
+        self.seen = []  # quanti messaggi erano già stati inviati quando l'azione è partita
+
+    def act(self, name, result=True):
+        def f():
+            self.seen.append((name, len(self.fk.notify_calls)))
+            return result
+        return f
+
+    def run_ticks(self, n, **kw):
+        d = make_b(self.fk, self.clock, **kw)
+        for i in range(n):
+            tick_at(d, self.clock, i * 30)
+        return d
+
+    def test_reboot_after_notification(self):
+        self.run_ticks(6, powerline=self.act("reboot"), presa=self.act("presa"))
+        self.assertEqual(self.seen, [("reboot", 2)])  # emergenza + avviso riavvio già inviati
+        self.assertEqual(self.fk.notify_calls[-1], MSG_POWERLINE_REBOOT)
+
+    def test_reboot_failure_notified(self):
+        self.run_ticks(6, powerline=self.act("reboot", False))
+        self.assertEqual(self.fk.notify_calls[-2:], [MSG_POWERLINE_REBOOT, MSG_POWERLINE_FALLITO])
+
+    def test_presa_two_ticks_later(self):
+        self.run_ticks(8, powerline=self.act("reboot"), presa=self.act("presa"))
+        self.assertEqual([n for n, _ in self.seen], ["reboot", "presa"])
+        self.assertEqual(self.fk.notify_calls[-1], MSG_PRESA_CYCLE)
+
+    def test_presa_failure_notified(self):
+        self.run_ticks(8, powerline=self.act("reboot"), presa=self.act("presa", False))
+        self.assertEqual(self.fk.notify_calls[-1], MSG_PRESA_FALLITA)
+
+    def test_final_failure_notified(self):
+        self.run_ticks(12, powerline=self.act("reboot"), presa=self.act("presa"))
+        self.assertEqual(self.fk.notify_calls[-1], MSG_RIPRISTINO_FALLITO)
+
+    def test_action_runs_even_if_telegram_down(self):
+        self.fk.notify_results = [False] * 50
+        self.run_ticks(6, powerline=self.act("reboot"))
+        self.assertEqual([n for n, _ in self.seen], ["reboot"])
+
+    def test_without_actions_wired_no_crash(self):
+        self.run_ticks(12)
+        self.assertEqual(self.fk.notify_calls[-1], MSG_RIPRISTINO_FALLITO)
+
+
+    def test_presa_uncertain_result_notified(self):
+        self.run_ticks(8, powerline=self.act("reboot"), presa=self.act("presa", None))
+        self.assertEqual(self.fk.notify_calls[-1], MSG_PRESA_INCERTA)
+
+    def test_gateway_up_means_no_actions_and_checked_only_on_failure(self):
+        calls = []
+        self.run_ticks(8, powerline=self.act("reboot"), presa=self.act("presa"),
+                       gateway=lambda: calls.append(1) or True)
+        self.assertEqual(self.seen, [])
+        self.assertEqual(len(calls), 8)  # probe sempre fallita -> gateway controllato ogni volta
+        fk = Fakes(probes=[True] * 3, blackouts=[False] * 50)
+        calls.clear()
+        d = make_b(fk, Clock(), gateway=lambda: calls.append(1) or True)
+        for _ in range(3):
+            d.tick()
+        self.assertEqual(calls, [])  # probe ok -> nessun ping al gateway
+
+    def test_blackout_seen_in_same_tick_cancels_action(self):
+        fk = Fakes(blackouts=[False, True])
+        seen = []
+        d = make_b(fk, self.clock, powerline=lambda: seen.append(1) or True)
+        for t in (0, 30, 60, 90, 120, 180):  # a t=180 sonda blackout e reboot nello stesso tick
+            tick_at(d, self.clock, t)
+        self.assertEqual(seen, [])
+        self.assertNotIn(MSG_POWERLINE_REBOOT, fk.notify_calls)
+        self.assertNotIn(MSG_POWERLINE_REBOOT, d.pending)
+
+
+class ScalaActionsTest(unittest.TestCase):
+    def test_missing_config_wires_nothing(self):
+        self.assertEqual(scala_actions({}), (None, None))
+
+    def test_full_config_wires_both(self):
+        env = {"POWERLINE_IP": "i", "POWERLINE_PWD": "p", "POWERLINE_PLUG_MAC": "m",
+               "TAPO_USER": "u", "TAPO_PASS": "p"}
+        powerline, presa = scala_actions(env)
+        self.assertTrue(callable(powerline) and callable(presa))
+
+
+class EventLogTest(unittest.TestCase):
+    def test_logs_probe_changes_and_state(self):
+        fk, clock = Fakes(probes=[False] * 3 + [True] * 3), Clock()
+        path = os.path.join(tempfile.mkdtemp(), "events.log")
+        d = make_b(fk, clock, events_path=path)
+        for t in range(6):
+            tick_at(d, clock, t)
+        lines = open(path).read().splitlines()
+        self.assertEqual(len(lines), 4, lines)
+        self.assertIn("sonda FALLITA", lines[0])
+        self.assertIn("stato normale -> emergenza", lines[1])
+        self.assertIn("sonda ok", lines[2])
+
+    def test_logs_batteria_transitions(self):
+        fk, clock = Fakes(blackouts=[True, True, True, False]), Clock()
+        path = os.path.join(tempfile.mkdtemp(), "events.log")
+        d = make_b(fk, clock, events_path=path)
+        to_batteria(d, clock)
+        tick_at(d, clock, 242)
+        text = open(path).read()
+        self.assertIn("stato emergenza -> batteria", text)
+        self.assertIn("stato batteria -> emergenza", text)
+
+
+class StampTest(unittest.TestCase):
+    def test_message_keeps_time_of_event_not_of_delivery(self):
+        fk, clock = Fakes(notify_results=[False, False, True]), Clock()
+        times = iter(["09:10", "09:30", "09:31"])
+        d = make_b(fk, clock, stamp=lambda: next(times))
+        for t in range(5):
+            tick_at(d, clock, t)
+        self.assertEqual(fk.notify_calls, ["[09:10] " + MSG_EMERGENZA] * 3)
+
+
+class PresaGiaSpentaTest(unittest.TestCase):
+    def test_off_plug_is_reported_not_failed(self):
+        fk, clock = Fakes(blackouts=[False]), Clock()
+        d = make_b(fk, clock, presa=lambda: netops.PRESA_GIA_SPENTA)
+        d.machine.state = "emergenza"
+        d.action_want = PRESA_CYCLE
+        tick_at(d, clock, 0)
+        self.assertEqual(fk.notify_calls, [MSG_PRESA_GIA_SPENTA])
+
+
+class WifiSpentoTest(unittest.TestCase):
+    def test_no_blackout_judgement_while_wifi_not_on(self):
+        fk, clock = Fakes(wifi_results=[False] * 10), Clock()
+        d = make_b(fk, clock)
+        to_batteria(d, clock)
+        self.assertEqual(d.machine.state, "emergenza")
+        self.assertEqual(fk.blackout_calls, 0)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,10 @@
+import asyncio
 import os
 import sys
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "source"))
+import tapo_find  # noqa: E402
 from tapo_find import blackout, load_known, match  # noqa: E402
 
 
@@ -32,7 +34,17 @@ def scan_raising():
     return scan
 
 
+def scan_missing_kasa():
+    async def scan():
+        raise ImportError("No module named 'kasa'")
+    return scan
+
+
 class TestBlackout(unittest.TestCase):
+    def test_missing_kasa_is_not_blackout(self):
+        # interprete senza kasa: non e' un blackout, e' un daemon avviato col Python sbagliato
+        self.assertFalse(blackout(scan_missing_kasa(), KNOWN))
+
     def test_empty_scan_is_blackout(self):
         self.assertTrue(blackout(scan_returning({}), KNOWN))
 
@@ -49,6 +61,26 @@ class TestBlackout(unittest.TestCase):
     def test_no_known_devices_is_never_blackout(self):
         # senza elenco non si puo' giudicare: mai blackout (evita spegnimenti sbagliati)
         self.assertFalse(blackout(scan_returning({}), {}))
+
+
+class TestScan(unittest.TestCase):
+    def _scan(self, per_iface):
+        async def discover(interface):
+            res = per_iface[interface]
+            if isinstance(res, Exception):
+                raise res
+            return res
+        return asyncio.run(tapo_find.scan(list(per_iface), discover))
+
+    def test_merges_interfaces_even_if_one_fails(self):
+        self.assertEqual(self._scan({"enp1s0": OSError("giu"), "wlo1": {"1.2.3.4": KNOWN_MAC}}),
+                         {"1.2.3.4": KNOWN_MAC})
+        self.assertEqual(self._scan({"enp1s0": {}, "wlo1": {"1.2.3.4": KNOWN_MAC}}),
+                         {"1.2.3.4": KNOWN_MAC})
+
+    def test_all_interfaces_failing_raises(self):
+        with self.assertRaises(OSError):
+            self._scan({"enp1s0": OSError("giu"), "wlo1": OSError("giu")})
 
 
 class TestLoadKnown(unittest.TestCase):
