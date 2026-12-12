@@ -8,7 +8,8 @@ import netops
 
 
 class FakeRun:
-    def __init__(self, returncodes=None, exc=None):
+    def __init__(self, returncodes=None, exc=None, stdouts=None):
+        self.stdouts = list(stdouts or [])
         self.calls = []
         self.inputs = []
         self.kws = []
@@ -22,7 +23,8 @@ class FakeRun:
         self.inputs.append(kw.get("input"))
         self.kws.append(kw)
         rc = self.returncodes.pop(0) if self.returncodes else 0
-        return SimpleNamespace(returncode=rc, stdout="", stderr="")
+        out = self.stdouts.pop(0) if self.stdouts else ""
+        return SimpleNamespace(returncode=rc, stdout=out, stderr="")
 
 
 class ProbeTest(unittest.TestCase):
@@ -207,6 +209,40 @@ class PresaCycleTest(unittest.TestCase):
 
     def test_missing_config_returns_false(self):
         self.assertFalse(netops.presa_cycle({}, 30, None))
+
+
+class LinkTest(unittest.TestCase):
+    def test_no_carrier_only_when_unavailable(self):
+        self.assertTrue(netops.no_carrier("enp1s0", run=FakeRun(stdouts=["20 (unavailable)\n"])))
+        self.assertFalse(netops.no_carrier("enp1s0", run=FakeRun(stdouts=["30 (disconnected)\n"])))
+        self.assertFalse(netops.no_carrier("enp1s0", run=FakeRun(returncodes=[1])))
+
+    def test_already_connected_not_reactivated(self):
+        run = FakeRun(stdouts=["100 (connected)\n"])
+        self.assertTrue(netops.set_link("enp1s0", True, run=run))
+        self.assertEqual(len(run.calls), 1)
+
+    def test_connect_when_down(self):
+        run = FakeRun(stdouts=["30 (disconnected)\n"])
+        self.assertTrue(netops.set_link("enp1s0", True, run=run))
+        self.assertEqual(run.calls[-1], ["nmcli", "--wait", "10", "device", "connect", "enp1s0"])
+
+    def test_disconnect_when_up(self):
+        run = FakeRun(stdouts=["100 (connected)\n"])
+        self.assertTrue(netops.set_link("enp1s0", False, run=run))
+        self.assertEqual(run.calls[-1], ["nmcli", "--wait", "10", "device", "disconnect", "enp1s0"])
+
+    def test_no_carrier_disconnect_is_noop(self):
+        run = FakeRun(stdouts=["20 (unavailable)\n"])
+        self.assertTrue(netops.set_link("enp1s0", False, run=run))
+        self.assertEqual(len(run.calls), 1)
+
+    def test_denied_is_false(self):
+        run = FakeRun(returncodes=[0, 1], stdouts=["100 (connected)\n"])
+        self.assertFalse(netops.set_link("enp1s0", False, run=run))
+
+    def test_unreadable_state_is_false(self):
+        self.assertFalse(netops.set_link("enp1s0", True, run=FakeRun(returncodes=[1])))
 
 
 if __name__ == "__main__":

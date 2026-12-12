@@ -13,8 +13,8 @@ import netops
 import tapo_find
 from sockpath import default_sock_path
 from version import VERSION
-from state import (BATTERIA, EMERGENZA, NOTIFY_BATTERIA, NOTIFY_EMERGENZA,
-                   NOTIFY_NORMALE, NOTIFY_RETE_TORNATA,
+from state import (BATTERIA, EMERGENZA, NOTIFY_AUTO, NOTIFY_MANUALE, NOTIFY_BATTERIA, NOTIFY_EMERGENZA,
+                   NORMALE, NOTIFY_NORMALE, NOTIFY_RETE_TORNATA,
                    NOTIFY_RIPRISTINO_FALLITO, POWERLINE_REBOOT, POWERSAVE_OFF,
                    POWERSAVE_ON, PRESA_CYCLE, WIFI_OFF, WIFI_ON, Machine)
 
@@ -32,7 +32,10 @@ MSG_PRESA_INCERTA = "Presa PC: errore dopo il comando di spegnimento, probabilme
 MSG_PRESA_GIA_SPENTA = "Presa PC già spenta (programma o comando manuale): non la riaccendo"
 MSG_PRESA_NON_TROVATA = "Presa PC non raggiungibile: forse spenta da programma o comando manuale, non la tocco"
 MSG_RIPRISTINO_FALLITO = "Ripristino automatico fallito: serve intervento manuale, riprovo tra 1 ora"
-MESSAGES = {NOTIFY_EMERGENZA: MSG_EMERGENZA, NOTIFY_NORMALE: MSG_NORMALE,
+MSG_MANUALE = "Modalità MANUALE: {}. Sonde, ripristino e blackout disattivati"
+MSG_AUTO = "Modalità automatica ripristinata"
+MESSAGES = {NOTIFY_AUTO: MSG_AUTO,
+            NOTIFY_EMERGENZA: MSG_EMERGENZA, NOTIFY_NORMALE: MSG_NORMALE,
             NOTIFY_BATTERIA: MSG_BATTERIA, NOTIFY_RETE_TORNATA: MSG_RETE_TORNATA,
             NOTIFY_RIPRISTINO_FALLITO: MSG_RIPRISTINO_FALLITO}
 # azione di scala -> (avviso prima, avviso se fallisce)
@@ -48,12 +51,15 @@ class Daemon:
     def __init__(self, machine, probe, wifi, notify, sock_path, *, blackout=None,
                  powersave=None, poweroff=None, powerline=None, presa=None, gateway=None,
                  queue_path=None, events_path=None, stamp=None, clock=time.monotonic,
+                 link=None, wifi_up=None, no_carrier=None,
                  autonomia_s=UPS_AUTONOMIA_MIN * 60 * SICUREZZA):
         self.machine, self._probe, self._wifi, self._notify = machine, probe, wifi, notify
         self._blackout, self._powersave, self._poweroff = blackout, powersave, poweroff
         self._scala = {POWERLINE_REBOOT: powerline, PRESA_CYCLE: presa}
         self._gateway = gateway  # solo router: distingue cavo giù da guasto ISP
         self.action_want = None  # azione di scala da eseguire dopo l'avviso
+        self._link, self._wifi_up = link, wifi_up  # None: il cavo non viene toccato
+        self._no_carrier = no_carrier
         self._clock, self.autonomia_s, self.queue_path = clock, autonomia_s, queue_path
         self.sock_path, self.events_path = sock_path, events_path
         self._last_ok, self._stamp = None, stamp
@@ -102,6 +108,8 @@ class Daemon:
                 if self._scala[act]:
                     self.action_msg = self._queue(SCALA_MSG[act][0])
                     self.action_want = act
+            elif act == NOTIFY_MANUALE:
+                self._queue(MSG_MANUALE.format(self.machine.state))
             else:
                 self._queue(MESSAGES[act])
             self.since = time.time()
@@ -116,9 +124,15 @@ class Daemon:
             pass  # il log non deve mai fermare il watchdog
 
     def tick(self):
-        if self.machine.state != BATTERIA:
-            ok = self._probe()
-            gw = bool(self._gateway()) if (not ok and self._gateway) else False
+        if self.machine.auto and self.machine.state != BATTERIA:
+            # in emergenza il cavo è staccato: si ricollega per la prova
+            cable = (self.machine.state != EMERGENZA or self._link is None
+                     or self._link(True))
+            ok = bool(cable) and self._probe()
+            gw = bool(self._gateway()) if (cable and not ok and self._gateway) else False
+            # nmcli fallito ma portante presente: non è il cavo, la scala aspetta
+            if not cable and self._no_carrier:
+                gw = not self._no_carrier()
             before = self.machine.state
             self._apply(self.machine.feed(ok, gateway_ok=gw))
             if ok != self._last_ok:  # solo cambi di esito: durata flap = differenza fra righe
@@ -127,7 +141,7 @@ class Daemon:
             if self.machine.state != before:
                 self._event(f"stato {before} -> {self.machine.state}")
         # in emergenza senza radio Wifi accesa i Tapo non si possono cercare: niente giudizio
-        if (self._blackout and self.machine.state in (EMERGENZA, BATTERIA)
+        if (self._blackout and self.machine.auto and self.machine.state in (EMERGENZA, BATTERIA)
                 and not (self.machine.state == EMERGENZA and self.wifi_want)
                 and self._clock() >= self._next_blackout):
             before = self.machine.state
@@ -135,8 +149,7 @@ class Daemon:
             if self.machine.state != before:
                 self._event(f"stato {before} -> {self.machine.state}")
             self._next_blackout = self._clock() + BLACKOUT_EVERY
-        if self.wifi_want is not None and self._wifi(self.wifi_want):
-            self.wifi_want = None
+        self._align_links()
         if (self._powersave and self.powersave_want is not None
                 and self._powersave(self.powersave_want)):
             self.powersave_want = None
@@ -170,20 +183,43 @@ class Daemon:
                 self._save_pending()  # consegna al prossimo avvio
             self._poweroff_done = self._poweroff()
 
+    def _align_links(self):
+        """Una sola connessione: si stacca la vecchia solo se la nuova risponde."""
+        if self.wifi_want is not None:
+            # verso il cavo: prima il cavo, poi si spegne il Wifi
+            if not self.wifi_want and self._link:
+                # collegato per NetworkManager non basta: in Auto il router deve rispondere
+                if not (self._link(True) and (not self.machine.auto or self._cable_answers())):
+                    return
+            if self._wifi(self.wifi_want):
+                self.wifi_want = None
+        if (self._link and self.wifi_want is None and self.machine.state != NORMALE
+                and not self.machine.count  # conferme del ritorno in corso: cavo su
+                and self._wifi_up()):
+            self._link(False)
+
+    def _cable_answers(self):
+        return bool((self._gateway or self._probe)())
+
     def _flush(self):
         while self.pending and self._notify(self.pending[0]):
             self.pending.pop(0)
 
     def status(self):
-        return {"state": self.machine.state, "since": self.since, "version": VERSION}
+        return {"state": self.machine.state, "auto": self.machine.auto,
+                "since": self.since, "version": VERSION}
 
     def start_server(self):
         # flock atomico: il check connect() aveva una race, due daemon -> Telegram doppi
-        self.lock = open(self.sock_path + ".lock", "w")
+        self.lock = open(self.sock_path + ".lock", "a+")  # "w" cancellerebbe il PID altrui
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
+            self.lock.close()
             raise SystemExit("daemon già in esecuzione")
+        self.lock.truncate(0)
+        self.lock.write(str(os.getpid()))  # la tray lo usa per fermare un daemon bloccato
+        self.lock.flush()
         try:
             os.unlink(self.sock_path)  # socket orfano (lock preso: nessun altro daemon)
         except OSError:
@@ -191,7 +227,7 @@ class Daemon:
         self.server = socket.socket(socket.AF_UNIX)
         self.server.bind(self.sock_path)
         os.chmod(self.sock_path, 0o600)
-        self.server.listen(4)
+        self.server.listen(16)
 
     def serve(self, timeout):
         end = time.monotonic() + timeout
@@ -208,6 +244,10 @@ class Daemon:
                         conn.sendall((json.dumps(self.status()) + "\n").encode())
                     elif cmd == "stop":
                         self.stopping = True
+                    elif cmd in ("manual normale", "manual emergenza", "auto"):
+                        self._apply(self.machine.set_auto() if cmd == "auto"
+                                    else self.machine.set_manual(cmd.split()[1]))
+                        return  # il tick successivo applica subito il cambio
                 except OSError:
                     pass
 
@@ -215,6 +255,8 @@ class Daemon:
         if self._powersave and self.battery_since is not None:
             self._powersave(False)  # uscita dal daemon in batteria: ripristina CPU/bluetooth
             self.battery_since = None
+        if self._link and self.server and self._link(True) and self._cable_answers():
+            self._wifi(False)  # si esce sul cavo; se non risponde il Wifi resta com'è
         if self.server:
             self.server.close()
             self.server = None
@@ -257,6 +299,9 @@ def main():
                notify, default_sock_path(), blackout=tapo_find.blackout,
                powersave=netops.set_powersave, poweroff=netops.poweroff,
                powerline=powerline, presa=presa,
+               link=partial(netops.set_link, IFACE),
+               wifi_up=partial(netops.connected, "wlo1"),
+               no_carrier=partial(netops.no_carrier, IFACE),
                gateway=partial(netops.gateway, IFACE, GATEWAY),
                queue_path=os.path.join(root, "output", "pending.json"),
                events_path=os.path.join(root, "output", "events.log"),

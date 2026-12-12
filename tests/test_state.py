@@ -2,6 +2,7 @@ import unittest
 
 from state import (BATTERIA, EMERGENZA, NORMALE, NOTIFY_BATTERIA,
                    NOTIFY_EMERGENZA, NOTIFY_NORMALE, NOTIFY_RETE_TORNATA,
+                   NOTIFY_AUTO, NOTIFY_MANUALE,
                    NOTIFY_RIPRISTINO_FALLITO, POWERLINE_REBOOT, POWERSAVE_OFF,
                    POWERSAVE_ON, PRESA_CYCLE, WIFI_OFF, WIFI_ON, Machine)
 
@@ -166,6 +167,44 @@ class ScalaTest(unittest.TestCase):
         m = in_emergenza()
         self.assertEqual([m.feed(False, gateway_ok=True) for _ in range(6)], [[]] * 6)
         self.assertEqual(m.feed(False), [POWERLINE_REBOOT])
+
+
+class ManualeTest(unittest.TestCase):
+    def test_manual_emergenza(self):
+        m = Machine()
+        self.assertEqual(m.set_manual(EMERGENZA), [WIFI_ON, NOTIFY_MANUALE])
+        self.assertEqual((m.state, m.auto), (EMERGENZA, False))
+
+    def test_manual_ignores_probes_and_blackout(self):
+        m = Machine()
+        m.set_manual(EMERGENZA)
+        for _ in range(10):
+            self.assertEqual(m.feed(True) + m.feed(False) + m.feed_blackout(True), [])
+        self.assertEqual(m.state, EMERGENZA)
+
+    def test_same_command_twice_is_silent(self):
+        m = Machine()
+        m.set_manual(NORMALE)
+        self.assertEqual(m.set_manual(NORMALE), [])
+
+    def test_manual_from_batteria_restores_power(self):
+        m = Machine()
+        m.state = BATTERIA
+        self.assertEqual(m.set_manual(NORMALE), [POWERSAVE_OFF, WIFI_OFF, NOTIFY_MANUALE])
+
+    def test_manual_batteria_rejected(self):
+        with self.assertRaises(ValueError):
+            Machine().set_manual(BATTERIA)
+
+    def test_auto_resumes_with_counters_zero(self):
+        m = Machine()
+        m.feed(False)
+        m.feed(False)
+        m.set_manual(NORMALE)
+        self.assertEqual(m.set_auto(), [NOTIFY_AUTO])
+        self.assertEqual(m.set_auto(), [])
+        self.assertEqual(m.feed(False), [])
+        self.assertEqual(m.count, 1)
 
 
 if __name__ == "__main__":

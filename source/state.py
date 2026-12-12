@@ -12,6 +12,8 @@ POWERSAVE_OFF = "powersave_off"
 POWERLINE_REBOOT = "powerline_reboot"
 PRESA_CYCLE = "presa_cycle"
 NOTIFY_RIPRISTINO_FALLITO = "notify_ripristino_fallito"
+NOTIFY_MANUALE = "notify_manuale"
+NOTIFY_AUTO = "notify_auto"
 
 # scala in emergenza: (tick da 30 s di attesa prima dell'azione, azione)
 SCALA = [(3, POWERLINE_REBOOT), (2, PRESA_CYCLE), (4, NOTIFY_RIPRISTINO_FALLITO)]
@@ -26,6 +28,7 @@ class Machine:
         self.blackout_threshold = blackout_threshold
         self.bcount = 0  # blackout consecutivi (solo in emergenza)
         self.state = NORMALE
+        self.auto = True  # False: stato scelto a mano, sonde ignorate
         self.count = 0  # fallimenti (normale) o successi (emergenza) consecutivi
         self.now = 0  # secondi cumulati dai feed (solo orientativo: in batteria non avanza)
         self.ladder_at = None  # istante dell'ultimo primo gradino: sopravvive a _scala_reset
@@ -33,6 +36,25 @@ class Machine:
 
     def _scala_reset(self):
         self.step, self.wait, self.due = 0, 0, SCALA[0][0]
+
+    def set_manual(self, state):
+        if state not in (NORMALE, EMERGENZA):
+            raise ValueError(state)
+        if not self.auto and state == self.state:
+            return []
+        acts = [POWERSAVE_OFF] if self.state == BATTERIA else []
+        self.auto, self.state = False, state
+        self.count = self.bcount = 0
+        self._scala_reset()
+        return acts + [WIFI_ON if state == EMERGENZA else WIFI_OFF, NOTIFY_MANUALE]
+
+    def set_auto(self):
+        if self.auto:
+            return []
+        self.auto = True
+        self.count = self.bcount = 0
+        self._scala_reset()
+        return [NOTIFY_AUTO]
 
     def _scala(self, gateway_ok):
         # solo se il cavo è davvero giù (gateway muto), nessun blackout in corso
@@ -55,7 +77,7 @@ class Machine:
         return [act]
 
     def feed(self, ok, gateway_ok=False):
-        if self.state == BATTERIA:
+        if not self.auto or self.state == BATTERIA:
             return []
         self.now += self.interval()
         if self.state == EMERGENZA:
@@ -75,6 +97,8 @@ class Machine:
         return []
 
     def feed_blackout(self, down):
+        if not self.auto:
+            return []
         if self.state == EMERGENZA:
             self.bcount = self.bcount + 1 if down else 0
             if self.bcount >= self.blackout_threshold:

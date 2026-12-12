@@ -20,6 +20,7 @@ La scala parte al massimo una volta all'ora (`COOLDOWN_S`), anche se il link va 
 Tempi totali dal primo guasto: gradino 1 a 120 s, gradino 2 a 180 s, fine scala a 300 s. Ritorno a `normale`: ~220 s se risolve il gradino 1, ~335 s se risolve il 2.
 
 Note:
+- In `emergenza` il cavo è staccato e si collega solo durante il controllo; se non si collega, il controllo conta come fallito. In modalità manuale la scala non parte.
 - Il riavvio dal pannello gira in un subprocess (`source/powerline_panel.py`) con timeout duro di 30 s; la password passa da stdin, non da argv. Dopo il reboot fa `logout`.
 - `presa_cycle` verifica che la regola abbia `enable`, `remain > 0` e `on`; se `off` dà errore dopo la verifica il messaggio è "probabilmente spenta".
 - Se in `tapo.env` mancano le chiavi di un gradino, quel gradino è disattivato (nessun avviso a vuoto) e all'avvio c'è un messaggio su stderr.

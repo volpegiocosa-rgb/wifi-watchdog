@@ -7,7 +7,8 @@ DESK="$HOME/.config/autostart/wifi-monitor.desktop"
 
 NEW="$(cat <<EOF
 polkit.addRule(function(action, subject) {
-    if (action.id == "org.freedesktop.NetworkManager.enable-disable-wifi" && subject.user == "$USER") {
+    if ((action.id == "org.freedesktop.NetworkManager.enable-disable-wifi" ||
+         action.id == "org.freedesktop.NetworkManager.network-control") && subject.user == "$USER") {
         return polkit.Result.YES;
     }
 });
@@ -15,7 +16,7 @@ EOF
 )"
 
 if [ "$(sudo cat "$RULE" 2>/dev/null || true)" != "$NEW" ]; then
-    echo "Scrivo $RULE (utente $USER può accendere/spegnere il Wifi)"
+    echo "Scrivo $RULE (utente $USER può accendere/spegnere il Wifi e collegare/staccare le connessioni)"
     printf '%s\n' "$NEW" | sudo tee "$RULE" >/dev/null
 else
     echo "Regola polkit già presente"
@@ -52,4 +53,4 @@ Name=Wifi Monitor
 Exec=python3 $ROOT/source/tray.py
 EOF
 echo "Autostart: $DESK"
-nmcli general permissions | grep enable-disable-wifi
+nmcli general permissions | grep -E "enable-disable-wifi|network-control"

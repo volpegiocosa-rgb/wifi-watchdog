@@ -1,11 +1,15 @@
+import fcntl
 import json
 import os
+import signal
 import socket
 import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
+import dashboard
 import tray
 
 
@@ -94,6 +98,56 @@ class TrayTest(unittest.TestCase):
         for k in ("normale", "emergenza", None):
             self.assertIn(k, tray.ICONS)
             self.assertTrue(os.path.exists(tray.ICONS[k]))
+
+
+class DashboardTest(unittest.TestCase):
+    def test_window_label_says_manual(self):
+        win = mock.MagicMock()
+        win._label = tray.state_label
+        dashboard.Dashboard.update(win, {"state": "emergenza", "auto": False})
+        win.state.set_text.assert_called_with("Stato: EMERGENZA (Wifi) (manuale)")
+
+    def test_view(self):
+        self.assertEqual(dashboard.view(None), {"auto": True, "auto_enabled": False,
+                                                "manual_enabled": False, "selected": None})
+        self.assertFalse(dashboard.view({"state": "normale"})["auto_enabled"])
+        v = dashboard.view({"state": "emergenza", "auto": False})
+        self.assertEqual((v["manual_enabled"], v["selected"]), (True, "emergenza"))
+        self.assertIsNone(dashboard.view({"state": "batteria", "auto": True})["selected"])
+
+    def test_keep_last_hides_busy_daemon(self):
+        last = {"state": "normale"}
+        self.assertEqual(tray.keep_last(None, last, 0), (last, 1))
+        self.assertEqual(tray.keep_last(None, last, 10), (None, 11))
+        self.assertEqual(tray.keep_last(last, None, 7), (last, 0))
+
+    def test_tooltip_manual(self):
+        tip = tray.tooltip({"state": "emergenza", "version": "1", "auto": False}, "1")
+        self.assertIn("(manuale)", tip)
+
+    def test_restart_without_daemon_only_spawns(self):
+        spawned, killed = [], []
+        tray.restart_daemon(os.path.join(tempfile.mkdtemp(), "s.sock"),
+                            lambda: spawned.append(1), kill=lambda *a: killed.append(a))
+        self.assertEqual((spawned, killed), ([1], []))
+
+    def test_restart_kills_hung_daemon(self):
+        p = os.path.join(tempfile.mkdtemp(), "s.sock")
+        lock = open(p + ".lock", "w")
+        self.addCleanup(lock.close)
+        lock.write("4242")
+        lock.flush()
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        spawned, killed = [], []
+
+        def kill(pid, sig):
+            killed.append((pid, sig))
+            if sig == signal.SIGKILL:
+                lock.close()
+
+        tray.restart_daemon(p, lambda: spawned.append(1), kill=kill, wait_s=0.2)
+        self.assertEqual(killed, [(4242, signal.SIGTERM), (4242, signal.SIGKILL)])
+        self.assertEqual(spawned, [1])
 
 
 if __name__ == "__main__":

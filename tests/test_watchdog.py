@@ -7,7 +7,7 @@ import unittest
 import netops
 from state import PRESA_CYCLE, Machine
 from version import VERSION
-from watchdog import (MSG_BATTERIA, MSG_EMERGENZA, MSG_NORMALE,
+from watchdog import (MSG_BATTERIA, MSG_EMERGENZA, MSG_MANUALE, MSG_NORMALE,
                       MSG_POWERLINE_FALLITO, MSG_POWERLINE_REBOOT,
                       MSG_PRESA_CYCLE, MSG_PRESA_FALLITA, MSG_PRESA_GIA_SPENTA,
                       MSG_PRESA_INCERTA, MSG_RETE_TORNATA,
@@ -423,6 +423,172 @@ class WifiSpentoTest(unittest.TestCase):
         to_batteria(d, clock)
         self.assertEqual(d.machine.state, "emergenza")
         self.assertEqual(fk.blackout_calls, 0)
+
+
+class Rete:
+    def __init__(self):
+        self.cable = self.can_drop = self.wifi_ok = self.up = self.reach = True
+        self.unplugged = True  # con cable False: senza portante (stato 20)
+
+    def link(self, on):
+        if on and not self.cable or not on and not self.can_drop:
+            return False
+        self.up = on
+        return True
+
+
+def make_l(fk, rete):
+    d = tempfile.mkdtemp()
+    return Daemon(Machine(), fk.probe, fk.wifi, fk.notify, os.path.join(d, "x.sock"),
+                  link=rete.link, wifi_up=lambda: rete.wifi_ok,
+                  gateway=lambda: rete.reach,
+                  no_carrier=lambda: not rete.cable and rete.unplugged)
+
+
+def run(d, n):
+    for _ in range(n):
+        d.tick()
+
+
+class ConnessioneUnicaTest(unittest.TestCase):
+    def test_emergenza_drops_cable(self):
+        rete = Rete()
+        d = make_l(Fakes(), rete)
+        run(d, 3)
+        self.assertFalse(rete.up)
+        run(d, 1)  # sonda: cavo su, fallita, di nuovo giù
+        self.assertFalse(rete.up)
+
+    def test_recovery_keeps_cable_during_confirmations(self):
+        rete, fk = Rete(), Fakes(probes=[False] * 3 + [True] * 3)
+        d = make_l(fk, rete)
+        run(d, 4)
+        self.assertTrue(rete.up)
+        run(d, 2)
+        self.assertEqual(d.machine.state, "normale")
+        self.assertTrue(rete.up)
+        self.assertEqual(fk.wifi_calls, [True, False])
+
+    def test_dead_cable_counts_as_failed_probe(self):
+        rete, fk = Rete(), Fakes()
+        d = make_l(fk, rete)
+        run(d, 3)
+        rete.cable = False
+        calls = fk.probe_calls
+        run(d, 3)
+        self.assertEqual(fk.probe_calls, calls)
+        self.assertEqual((d.machine.state, fk.wifi_calls), ("emergenza", [True]))
+        self.assertEqual(d.machine.step, 1)  # la scala procede: primo gradino scattato
+
+    def test_wifi_not_associated_keeps_cable(self):
+        rete = Rete()
+        rete.wifi_ok = False
+        run(make_l(Fakes(), rete), 5)
+        self.assertTrue(rete.up)
+
+    def test_disconnect_denied_keeps_probing(self):
+        rete, fk = Rete(), Fakes()
+        rete.can_drop = False
+        d = make_l(fk, rete)
+        run(d, 5)
+        self.assertEqual((rete.up, fk.probe_calls), (True, 5))
+
+    def test_wifi_stays_if_cable_cannot_connect_at_start(self):
+        rete, fk = Rete(), Fakes(probes=[True, True])
+        rete.cable = False
+        d = make_l(fk, rete)
+        d.wifi_want = False
+        run(d, 1)
+        self.assertEqual(fk.wifi_calls, [])
+        rete.cable = True
+        run(d, 1)
+        self.assertEqual(fk.wifi_calls, [False])
+
+
+class CavoMutoTest(unittest.TestCase):
+    """NetworkManager collega il cavo anche se oltre il powerline non risponde nessuno."""
+
+    def test_start_keeps_wifi_until_router_answers(self):
+        rete, fk = Rete(), Fakes(probes=[False, False])
+        rete.reach = False
+        d = make_l(fk, rete)
+        d.wifi_want = False
+        run(d, 1)
+        self.assertEqual(fk.wifi_calls, [])
+        rete.reach = True
+        run(d, 1)
+        self.assertEqual(fk.wifi_calls, [False])
+
+    def test_close_keeps_wifi_if_router_silent(self):
+        rete, fk = Rete(), Fakes()
+        rete.reach = False
+        d = make_l(fk, rete)
+        d.start_server()
+        d.close()
+        self.assertEqual(fk.wifi_calls, [])
+
+    def test_nmcli_failure_with_carrier_does_not_climb_ladder(self):
+        rete, fk = Rete(), Fakes()
+        d = make_l(fk, rete)
+        run(d, 3)
+        rete.cable, rete.unplugged = False, False
+        run(d, 6)
+        self.assertEqual(d.machine.step, 0)
+
+
+class ManualeDaemonTest(unittest.TestCase):
+    def serve_cmd(self, d, line):
+        c = socket.socket(socket.AF_UNIX)
+        c.connect(d.sock_path)
+        c.sendall(line.encode())
+        c.close()
+        d.serve(0.2)
+
+    def setUp(self):
+        self.fk, self.rete = Fakes(), Rete()
+        self.d = make_l(self.fk, self.rete)
+        self.d.start_server()
+        self.addCleanup(self.d.close)
+
+    def test_manual_emergenza_and_back(self):
+        self.serve_cmd(self.d, "manual emergenza\n")
+        self.d.tick()
+        self.assertEqual((self.fk.probe_calls, self.fk.wifi_calls, self.rete.up), (0, [True], False))
+        self.assertEqual(self.fk.notify_calls, [MSG_MANUALE.format("emergenza")])
+        self.assertFalse(self.d.status()["auto"])
+        self.serve_cmd(self.d, "auto\n")
+        self.d.tick()
+        self.assertEqual(self.fk.probe_calls, 1)
+
+    def test_no_blackout_probe_in_manual(self):
+        clock = Clock()
+        d = make_b(self.fk, clock)
+        d._apply(d.machine.set_manual("emergenza"))
+        for t in (0, 100, 200):
+            tick_at(d, clock, t)
+        self.assertEqual(self.fk.blackout_calls, 0)
+
+    def test_invalid_commands_ignored(self):
+        for line in ("manual batteria\n", "manual\n", "boh\n"):
+            self.serve_cmd(self.d, line)
+        self.assertTrue(self.d.status()["auto"])
+        self.assertFalse(self.d.stopping)
+
+    def test_close_reconnects_cable_then_wifi_off(self):
+        self.rete.up = False
+        self.d.close()
+        self.assertEqual((self.rete.up, self.fk.wifi_calls), (True, [False]))
+
+    def test_close_with_dead_cable_keeps_wifi(self):
+        self.rete.cable = False
+        self.d.close()
+        self.assertEqual(self.fk.wifi_calls, [])
+
+    def test_lock_holds_pid_even_after_second_start(self):
+        with self.assertRaises(SystemExit):
+            Daemon(Machine(), None, None, None, self.d.sock_path).start_server()
+        with open(self.d.sock_path + ".lock") as f:
+            self.assertEqual(int(f.read()), os.getpid())
 
 
 if __name__ == "__main__":

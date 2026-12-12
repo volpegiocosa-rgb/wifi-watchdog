@@ -27,6 +27,38 @@ def set_wifi(on, run=subprocess.run):
     return ok
 
 
+def _link_state(iface, run):
+    """Stato NetworkManager: 100 collegato, <=30 giù. None se illeggibile."""
+    try:
+        r = run(["nmcli", "-g", "GENERAL.STATE", "device", "show", iface],
+                capture_output=True, text=True, timeout=15)
+        return int(r.stdout.split()[0]) if r.returncode == 0 else None
+    except Exception as e:
+        print(f"errore nmcli: {e}", file=sys.stderr)
+        return None
+
+
+def connected(iface, run=subprocess.run):
+    return _link_state(iface, run) == 100
+
+
+def no_carrier(iface, run=subprocess.run):
+    """Stato 20 (unavailable): nessuna portante, il cavo è davvero giù."""
+    return _link_state(iface, run) == 20
+
+
+def set_link(iface, on, run=subprocess.run):
+    """Collega/stacca un'interfaccia; non tocca se è già come richiesto
+    (riattivare una connessione attiva la fa cadere)."""
+    state = _link_state(iface, run)
+    if state is None:
+        return False
+    if (state == 100) if on else (state <= 30):
+        return True
+    return _ok(run, ["nmcli", "--wait", "10", "device",
+                     "connect" if on else "disconnect", iface], timeout=15)
+
+
 def set_powersave(on, run=subprocess.run):
     return _ok(run, ["sudo", "-n", "/usr/local/sbin/wifi-monitor-powersave", "on" if on else "off"])
 
