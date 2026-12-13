@@ -45,13 +45,34 @@ SCALA_MSG = {POWERLINE_REBOOT: (MSG_POWERLINE_REBOOT, MSG_POWERLINE_FALLITO),
 UPS_AUTONOMIA_MIN = 30  # uso "modem router" dal link UPS Tecnoware ERA PLUS 650
 SICUREZZA = 0.75        # fattore di sicurezza 25% (spec)
 BLACKOUT_EVERY = 60     # secondi tra due test blackout
+LAN_MIN, LAN_MAX = 5, 6000  # secondi tra due sonde in normale
+DEFAULTS = {"lan_s": 10, "presa": False}
+
+
+def _valid_lan(v):
+    return type(v) is int and LAN_MIN <= v <= LAN_MAX  # type(): True non è un numero
+
+
+def load_settings(path):
+    """Impostazioni della dashboard; file assente o valori non validi: DEFAULTS."""
+    try:
+        with open(path) as f:
+            data = dict(json.load(f))
+    except (OSError, ValueError, TypeError):
+        data = {}
+    out = dict(DEFAULTS)
+    if _valid_lan(data.get("lan_s")):
+        out["lan_s"] = data["lan_s"]
+    if type(data.get("presa")) is bool:
+        out["presa"] = data["presa"]
+    return out
 
 
 class Daemon:
     def __init__(self, machine, probe, wifi, notify, sock_path, *, blackout=None,
                  powersave=None, poweroff=None, powerline=None, presa=None, gateway=None,
                  queue_path=None, events_path=None, stamp=None, clock=time.monotonic,
-                 link=None, wifi_up=None, no_carrier=None,
+                 link=None, wifi_up=None, no_carrier=None, settings_path=None,
                  autonomia_s=UPS_AUTONOMIA_MIN * 60 * SICUREZZA):
         self.machine, self._probe, self._wifi, self._notify = machine, probe, wifi, notify
         self._blackout, self._powersave, self._poweroff = blackout, powersave, poweroff
@@ -73,6 +94,34 @@ class Daemon:
         self.since = time.time()
         self.stopping = False
         self.server = None
+        self.settings_path = settings_path
+        if settings_path:
+            s = load_settings(settings_path)
+            machine.lan_s, machine.presa = s["lan_s"], s["presa"]
+
+    def _set(self, key, value):
+        """`set lan <s>` / `set presa on|off`. True se l'attesa in corso va interrotta."""
+        m = self.machine
+        if key == "lan" and value.isdecimal() and _valid_lan(int(value)):
+            changed, m.lan_s = int(value) != m.lan_s, int(value)
+        elif key == "presa" and value in ("on", "off"):
+            m.set_presa(value == "on")
+            changed = False
+        else:
+            return False
+        if self.settings_path:
+            try:
+                with open(self.settings_path, "w") as f:
+                    json.dump({"lan_s": m.lan_s, "presa": m.presa}, f)
+            except OSError as e:
+                print(f"impostazioni non salvate: {e}", file=sys.stderr)
+        # solo in normale l'intervallo è lan_s: altrove un tick in più falserebbe la scala
+        return changed and m.state == NORMALE
+
+    def sleep_s(self):
+        """Attesa fino al prossimo tick: con lavoro in sospeso si riprova come prima."""
+        pending = self.wifi_want is not None or self.powersave_want is not None or self.pending
+        return min(self.machine.interval(), 10) if pending else self.machine.interval()
 
     def _load_pending(self):
         try:
@@ -222,7 +271,8 @@ class Daemon:
 
     def status(self):
         return {"state": self.machine.state, "auto": self.machine.auto,
-                "since": self.since, "version": VERSION}
+                "since": self.since, "version": VERSION,
+                "lan_s": self.machine.lan_s, "presa": self.machine.presa}
 
     def start_server(self):
         # flock atomico: il check connect() aveva una race, due daemon -> Telegram doppi
@@ -263,6 +313,10 @@ class Daemon:
                         self._apply(self.machine.set_auto() if cmd == "auto"
                                     else self.machine.set_manual(cmd.split()[1]))
                         return  # il tick successivo applica subito il cambio
+                    elif cmd.startswith("set "):
+                        args = cmd.split()
+                        if len(args) == 3 and self._set(args[1], args[2]):
+                            return
                 except OSError:
                     pass
 
@@ -320,6 +374,7 @@ def main():
                gateway=partial(netops.gateway, IFACE, GATEWAY),
                queue_path=os.path.join(root, "output", "pending.json"),
                events_path=os.path.join(root, "output", "events.log"),
+               settings_path=os.path.join(root, "output", "settings.json"),
                stamp=partial(time.strftime, "%d/%m %H:%M"))
     os.makedirs(os.path.join(root, "output"), exist_ok=True)
     d.start_server()
@@ -329,7 +384,7 @@ def main():
     try:
         while not d.stopping:
             d.tick()
-            d.serve(m.interval())
+            d.serve(d.sleep_s())
     finally:
         d.close()
 

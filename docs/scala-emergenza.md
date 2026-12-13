@@ -20,6 +20,8 @@ La scala parte al massimo una volta all'ora (`COOLDOWN_S`), anche se il link va 
 Tempi totali dal primo guasto: gradino 1 a 120 s, gradino 2 a 180 s, fine scala a 300 s. Ritorno a `normale`: ~220 s se risolve il gradino 1, ~335 s se risolve il 2.
 
 Note:
+- Senza Presa PC (interruttore "Presa presente" spento, valore iniziale) il gradino 2 non esiste: riavvio dal pannello, attesa 120 s, avviso di ripristino fallito. Fine scala a 240 s dal primo guasto.
+- La frequenza "Controllo LAN" (5–6000 s, iniziale 10) vale solo in `normale`. I tempi "dal primo guasto" di questa pagina assumono 10 s. Con lavoro in sospeso (Wifi, risparmio energetico, Telegram) il daemon riprova comunque ogni 10 s.
 - Durante un gradino il cavo è collegato e il Wifi spento: il profilo Wifi ha una rotta fissa verso l'adattatore che, a powerline giù, non porta a nulla. Poi il Wifi si riaccende. Sessioni remote e Tailscale cadono per la durata dell'azione. Se il cavo non ha portante il Wifi resta acceso. L'esito va in `output/events.log`.
 - In `emergenza` il cavo è staccato e si collega solo durante il controllo; se non si collega, il controllo conta come fallito. In modalità manuale la scala non parte.
 - Il riavvio dal pannello gira in un subprocess (`source/powerline_panel.py`) con timeout duro di 30 s; la password passa da stdin, non da argv. Dopo il reboot fa `logout`.

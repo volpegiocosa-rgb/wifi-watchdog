@@ -6,7 +6,7 @@ Watchdog di rete per un mini server Debian (Intel N100) collegato al router tram
 
 | Stato | Quando | Cosa fa |
 |---|---|---|
-| `normale` | cavo `enp1s0` raggiunge gateway `192.168.0.1` e `1.1.1.1` | check ogni 10 s, Wifi spento |
+| `normale` | cavo `enp1s0` raggiunge gateway `192.168.0.1` e `1.1.1.1` | check ogni 10 s (regolabile, 5–6000 s), Wifi spento |
 | `emergenza` | 3 check falliti di fila | Wifi `<SSID>` acceso, messaggio Telegram, check ogni 30 s; 3 successi di fila → `normale` |
 | `batteria` | in `emergenza`, 3 sonde Tapo a 60 s di distanza senza alcuna risposta | messaggio Telegram, risparmio energetico, check ogni 60 s |
 

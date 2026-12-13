@@ -2,10 +2,11 @@ import json
 import os
 import socket
 import tempfile
+import time
 import unittest
 
 import netops
-from state import PRESA_CYCLE, Machine
+from state import EMERGENZA, PRESA_CYCLE, Machine
 from version import VERSION
 from watchdog import (MSG_BATTERIA, MSG_EMERGENZA, MSG_MANUALE, MSG_NORMALE,
                       MSG_POWERLINE_FALLITO, MSG_POWERLINE_REBOOT,
@@ -596,6 +597,78 @@ class ScalaSulCavoTest(unittest.TestCase):
         run(d, 6)
         with open(self.events) as f:
             self.assertIn("scala powerline_reboot: False", f.read())
+
+
+class ImpostazioniDaemonTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "settings.json")
+
+    def make(self, path=None, **kw):
+        fk = Fakes()
+        return Daemon(Machine(), fk.probe, fk.wifi, fk.notify,
+                      os.path.join(self.dir, "x.sock"),
+                      settings_path=path or self.path, **kw)
+
+    def send(self, d, line):
+        """Manda un comando e torna True se `serve` è uscito prima della scadenza."""
+        d.start_server()
+        c = socket.socket(socket.AF_UNIX)
+        c.connect(d.sock_path)
+        c.sendall(line.encode() + b"\n")
+        start = time.monotonic()
+        d.serve(0.3)
+        c.close()
+        woke = time.monotonic() - start < 0.25
+        d.close()
+        return woke
+
+    def settings(self, d):
+        return d.status()["lan_s"], d.status()["presa"]
+
+    def test_initial_values_without_file(self):
+        self.assertEqual(self.settings(self.make()), (10, False))
+
+    def test_commands_apply_and_persist(self):
+        d = self.make()
+        self.assertTrue(self.send(d, "set lan 6000"))  # nuovo intervallo subito
+        self.send(d, "set presa on")
+        self.assertEqual(self.settings(d), (6000, True))
+        self.assertEqual(self.settings(self.make()), (6000, True))
+
+    def test_lan_in_emergenza_does_not_add_a_tick(self):
+        d = self.make()
+        d.machine.state = EMERGENZA
+        self.assertFalse(self.send(d, "set lan 60"))
+
+    def test_invalid_commands_ignored(self):
+        d = self.make()
+        for line in ("set lan abc", "set lan 4", "set lan 6001", "set lan",
+                     "set presa forse", "set boh 1"):
+            self.send(d, line)
+            self.assertEqual(self.settings(d), (10, False), line)
+
+    def test_bad_file_gives_initial_values(self):
+        for text in ("{rotto", "[1]", '{"lan_s": "60", "presa": 1}', '{"lan_s": true}',
+                     '{"lan_s": 999999}'):
+            with open(self.path, "w") as f:
+                f.write(text)
+            self.assertEqual(self.settings(self.make()), (10, False), text)
+
+    def test_unwritable_file_keeps_value_in_memory(self):
+        d = self.make(path=os.path.join(self.dir, "manca", "s.json"))
+        self.send(d, "set lan 60")
+        self.assertEqual(self.settings(d), (60, False))
+
+    def test_pending_work_is_retried_within_10s(self):
+        d = self.make()
+        d.machine.lan_s = 6000
+        self.assertEqual(d.sleep_s(), 6000)
+        for attr, value in (("wifi_want", False), ("powersave_want", False), ("pending", ["x"])):
+            old = getattr(d, attr)
+            setattr(d, attr, value)
+            self.assertEqual(d.sleep_s(), 10, attr)
+            setattr(d, attr, old)
 
 
 class ManualeDaemonTest(unittest.TestCase):

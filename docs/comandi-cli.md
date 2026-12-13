@@ -27,6 +27,16 @@ echo 'manual emergenza' | socat - UNIX-CONNECT:$SOCK
 echo auto | socat - UNIX-CONNECT:$SOCK
 ```
 
+Impostazioni (dalla v1.5.0), salvate in `output/settings.json`:
+
+```bash
+# frequenza del controllo cavo in normale, 5-6000 secondi
+echo 'set lan 60' | socat - UNIX-CONNECT:$SOCK
+
+# Presa PC presente o assente nella scala di ripristino
+echo 'set presa off' | socat - UNIX-CONNECT:$SOCK
+```
+
 In manuale il blackout non viene rilevato: l'UPS si scarica e il mini server si spegne di colpo.
 
 ## Fermare e riavviare il daemon

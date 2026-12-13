@@ -109,7 +109,12 @@ class DashboardTest(unittest.TestCase):
 
     def test_view(self):
         self.assertEqual(dashboard.view(None), {"auto": True, "auto_enabled": False,
-                                                "manual_enabled": False, "selected": None})
+                                                "manual_enabled": False, "selected": None,
+                                                "settings_enabled": False, "lan_s": 10,
+                                                "presa": False})
+        self.assertFalse(dashboard.view({"state": "normale", "auto": True})["settings_enabled"])
+        v = dashboard.view({"state": "normale", "auto": True, "lan_s": 60, "presa": True})
+        self.assertEqual((v["settings_enabled"], v["lan_s"], v["presa"]), (True, 60, True))
         self.assertFalse(dashboard.view({"state": "normale"})["auto_enabled"])
         v = dashboard.view({"state": "emergenza", "auto": False})
         self.assertEqual((v["manual_enabled"], v["selected"]), (True, "emergenza"))

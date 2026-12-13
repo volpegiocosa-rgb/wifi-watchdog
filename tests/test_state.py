@@ -169,6 +169,28 @@ class ScalaTest(unittest.TestCase):
         self.assertEqual(m.feed(False), [POWERLINE_REBOOT])
 
 
+class ImpostazioniTest(unittest.TestCase):
+    def test_lan_interval_only_in_normale(self):
+        m = Machine(lan_s=60)
+        self.assertEqual(m.interval(), 60)
+        feed_all(m, [False] * 3)
+        self.assertEqual(m.interval(), 30)
+
+    def test_no_presa_skips_step(self):
+        m = in_emergenza()
+        m.set_presa(False)
+        out = [m.feed(False) for _ in range(7)]
+        self.assertEqual(out, [[], [], [POWERLINE_REBOOT], [], [], [],
+                               [NOTIFY_RIPRISTINO_FALLITO]])
+
+    def test_set_presa_restarts_ladder(self):
+        m = in_emergenza()
+        for _ in range(3):
+            m.feed(False)
+        m.set_presa(False)
+        self.assertEqual((m.step, m.wait), (0, 0))
+
+
 class ManualeTest(unittest.TestCase):
     def test_manual_emergenza(self):
         m = Machine()

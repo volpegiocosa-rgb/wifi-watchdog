@@ -22,7 +22,10 @@ COOLDOWN_S = 3600  # la scala parte al massimo una volta all'ora, anche con link
 
 
 class Machine:
-    def __init__(self, fail_threshold=3, ok_threshold=3, blackout_threshold=3):
+    def __init__(self, fail_threshold=3, ok_threshold=3, blackout_threshold=3,
+                 lan_s=10, presa=True):
+        self.lan_s = lan_s  # secondi tra due sonde in normale
+        self.presa = presa  # False: la scala salta la Presa PC
         self.fail_threshold = fail_threshold
         self.ok_threshold = ok_threshold
         self.blackout_threshold = blackout_threshold
@@ -36,6 +39,14 @@ class Machine:
 
     def _scala_reset(self):
         self.step, self.wait, self.due = 0, 0, SCALA[0][0]
+
+    def _gradini(self):
+        return SCALA if self.presa else [g for g in SCALA if g[1] != PRESA_CYCLE]
+
+    def set_presa(self, on):
+        if on != self.presa:
+            self.presa = on
+            self._scala_reset()
 
     def set_manual(self, state):
         if state not in (NORMALE, EMERGENZA):
@@ -67,13 +78,14 @@ class Machine:
                     self.wait, self.due = 0, -(-left // 30)
                     return []
             self.ladder_at = self.now
-        act = SCALA[self.step][1]
+        gradini = self._gradini()
+        act = gradini[self.step][1]
         self.step += 1
         self.wait = 0
-        if self.step == len(SCALA):
+        if self.step == len(gradini):
             self.step, self.due = 0, COOLDOWN
         else:
-            self.due = SCALA[self.step][0]
+            self.due = gradini[self.step][0]
         return [act]
 
     def feed(self, ok, gateway_ok=False):
@@ -111,4 +123,4 @@ class Machine:
         return []
 
     def interval(self):
-        return {NORMALE: 10, EMERGENZA: 30}.get(self.state, 60)
+        return {NORMALE: self.lan_s, EMERGENZA: 30}.get(self.state, 60)

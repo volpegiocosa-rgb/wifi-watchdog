@@ -16,12 +16,13 @@ Watchdog di rete per un mini server Debian (Intel N100) alimentato da UPS. Lingu
 
 ## Architettura
 
-Tre stati: `normale` (cavo enp1s0, check 10 s) → `emergenza` (Wifi acceso, check 30 s) → `batteria` (blackout, check 60 s). Specifica dello stato `batteria`: `betteria-stato.md`; decisioni in `docs/decisioni.md`; piani e ledger in `docs/superpowers/`.
+Tre stati: `normale` (cavo enp1s0, check `lan_s`, iniziale 10 s) → `emergenza` (Wifi acceso, check 30 s) → `batteria` (blackout, check 60 s). Specifica dello stato `batteria`: `betteria-stato.md`; decisioni in `docs/decisioni.md`; piani e ledger in `docs/superpowers/`.
 
 - `source/state.py`: `Machine`, macchina a stati pura senza I/O. `feed(ok)` gestisce cavo ↔ emergenza, `feed_blackout(down)` emergenza ↔ batteria. Restituisce liste di azioni (`WIFI_ON`, `POWERSAVE_ON`, `NOTIFY_*`, `POWERLINE_REBOOT`, `PRESA_CYCLE`), non le esegue. In `emergenza` conta i tick e propone la scala di ripristino (`SCALA`, `COOLDOWN`): tabella in `docs/scala-emergenza.md`.
 - `source/watchdog.py`: `Daemon` collega la macchina agli effetti. Riceve per iniezione `probe`, `wifi`, `notify`, `blackout`, `powersave`, `poweroff`, `clock`: i test usano fake e un clock manuale (`tests/test_watchdog.py`: `Fakes`, `Clock`, `make_b`). Gestisce retry di wifi/powersave/Telegram (`wifi_want`, `powersave_want`, `pending`), timer di autonomia UPS (`UPS_AUTONOMIA_MIN` × `SICUREZZA`), socket Unix (`status`, `manual …`, `auto`, `stop`) con flock anti-doppia istanza; il file di lock contiene il PID.
 - Una sola connessione: cavo in `normale`, Wifi in `emergenza`/`batteria` (`Daemon._align_links`, `link` e `wifi_up` iniettati). La vecchia si stacca solo se la nuova risponde; in `emergenza` il cavo si collega per la sonda, e durante un gradino di scala si spegne il Wifi (`Daemon._run_step`).
 - Modalità manuale: `Machine.set_manual`/`set_auto`, comandi socket `manual normale|emergenza`, `auto` (`docs/comandi-cli.md`). In manuale niente sonde, scala né blackout.
+- Impostazioni utente (`set lan <s>`, `set presa on|off`): salvate dal daemon in `output/settings.json`. Senza presa la scala salta `PRESA_CYCLE`.
 - `source/netops.py`: wrapper di subprocess (ping, nmcli, curl per Telegram, sudo per powersave/poweroff, `powerline_reboot` dal pannello con `TL_WPA4220.py`, `presa_cycle` con countdown Tapo via python-kasa). Ogni funzione accetta `run=` per i test.
 - `source/tapo_find.py`: discovery UDP dei dispositivi Tapo per MAC (`KNOWN`, caricato da `tapo.env`; gli IP sono dinamici). Senza elenco `blackout()` ritorna sempre False. `blackout()` è la sonda usata dal daemon.
 - `source/powersave.sh`: eseguito come root via sudoers, `on|off`, stato salvato in `/var/lib/wifi-monitor-powersave` (sopravvive al reboot), cancellato solo a ripristino completo.
