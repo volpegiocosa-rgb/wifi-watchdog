@@ -166,7 +166,7 @@ class Daemon:
                     self.pending.remove(self.action_msg)
             else:
                 self._flush()  # l'avviso parte prima: dopo l'azione la rete può sparire
-                res = self._scala[act]()
+                res = self._run_step(act)
                 if res is None:
                     self._queue(MSG_PRESA_INCERTA)
                 elif res == netops.PRESA_GIA_SPENTA:
@@ -182,6 +182,21 @@ class Daemon:
             if self.queue_path and self.pending:
                 self._save_pending()  # consegna al prossimo avvio
             self._poweroff_done = self._poweroff()
+
+    def _run_step(self, act):
+        """Il pannello e la presa si raggiungono dal cavo: con il Wifi acceso la rotta fissa
+        del profilo manda l'adattatore sul Wifi, inutile a powerline giù. Se il cavo non si
+        collega il Wifi resta acceso."""
+        on_cable = bool(self._link and self._link(True) and self._wifi(False))
+        try:
+            res = self._scala[act]()
+        finally:  # anche se il daemon viene fermato a metà
+            if on_cable:
+                self.wifi_want = True
+                self._next_blackout = self._clock() + BLACKOUT_EVERY  # tempo di riassociarsi
+                self._align_links()
+        self._event(f"scala {act}: {res}")
+        return res
 
     def _align_links(self):
         """Una sola connessione: si stacca la vecchia solo se la nuova risponde."""

@@ -536,6 +536,68 @@ class CavoMutoTest(unittest.TestCase):
         self.assertEqual(d.machine.step, 0)
 
 
+class ScalaSulCavoTest(unittest.TestCase):
+    """Il pannello del powerline si raggiunge solo dal cavo: il profilo Wifi ha una
+    rotta fissa verso l'adattatore, che con il powerline giù non porta a nulla."""
+
+    def make(self, result=True, boom=False):
+        self.log, self.rete = [], Rete()
+        self.rete.reach = False
+        self.events = os.path.join(tempfile.mkdtemp(), "events.log")
+
+        def link(on):
+            ok = self.rete.link(on)
+            self.log.append(("cavo", on))
+            return ok
+
+        def wifi(on):
+            self.log.append(("wifi", on))
+            return True
+
+        def action():
+            self.log.append(("azione", self.rete.up))
+            if boom:
+                raise SystemExit
+            return result
+
+        return Daemon(Machine(), Fakes().probe, wifi, lambda t: True,
+                      os.path.join(tempfile.mkdtemp(), "x.sock"), link=link,
+                      wifi_up=lambda: True, gateway=lambda: False, powerline=action,
+                      events_path=self.events)
+
+    def around_action(self):
+        i = next(i for i, e in enumerate(self.log) if e[0] == "azione")
+        return self.log[i - 2:i + 2]
+
+    def test_action_runs_on_cable_with_wifi_off_then_wifi_back(self):
+        d = self.make()
+        run(d, 6)
+        self.assertEqual(self.around_action(),
+                         [("cavo", True), ("wifi", False), ("azione", True), ("wifi", True)])
+
+    def test_wifi_restored_even_if_daemon_is_stopped_during_action(self):
+        d = self.make(boom=True)
+        with self.assertRaises(SystemExit):
+            run(d, 6)
+        # dopo il Wifi l'allineamento può già staccare il cavo: conta l'ultimo comando Wifi
+        self.assertEqual([e for e in self.log if e[0] == "wifi"][-1], ("wifi", True))
+
+    def test_cable_without_carrier_keeps_wifi_on(self):
+        d = self.make()
+        run(d, 3)
+        self.rete.cable = False
+        self.log.clear()
+        run(d, 3)
+        self.assertIn(("azione", False), self.log)
+        self.assertNotIn(("wifi", False), self.log)
+
+    def test_outcome_written_to_event_log(self):
+        d = self.make(result=False)
+        run(d, 6)
+        with open(self.events) as f:
+            self.assertIn("scala powerline_reboot: False", f.read())
+
+
 class ManualeDaemonTest(unittest.TestCase):
     def serve_cmd(self, d, line):
         c = socket.socket(socket.AF_UNIX)
